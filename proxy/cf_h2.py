@@ -27,8 +27,8 @@ MAX_CHANNEL_BYTES = 8 * 1024 * 1024
 MAX_LANE_REQUESTS = 64
 MAX_LANE_BYTES = 32 * 1024 * 1024
 MAX_LANE_REPLY_BYTES = 32 * 1024 * 1024
-DOMAIN_COOLDOWN = 30.0
-REQUEST_TIMEOUT = 65.0
+DOMAIN_COOLDOWN = 1.0
+REQUEST_TIMEOUT = 95.0
 SETUP_TIMEOUT = 8.0
 REPLAY_IDLE_SECONDS = 1.0
 REPLAY_REQUEST_SECONDS = 3.0
@@ -491,6 +491,12 @@ class _HttpChannel:
                             trace.request if trace is not None else 0,
                             body[:8] != b'\x00' * 8, len(body), replay)
             self._fail(exc)
+        except httpx.ReadTimeout as exc:
+            if trace is not None:
+                trace.phase = 'error-ReadTimeout'
+            stats.h2_errors += 1
+            log.debug('[%s] H2 lane=%d channel=%d request read timeout (idle/poll)',
+                      self.label, self.lane.lane_id, self.channel_id)
         except Exception as exc:
             if trace is not None:
                 trace.phase = 'error-' + type(exc).__name__
@@ -629,9 +635,10 @@ class _HttpLane:
         self.reply_buffer_bytes = 0
         self.capacity = asyncio.Condition()
         self.client = httpx.AsyncClient(
-            transport=H2Transport(max_streams=MAX_LANE_REQUESTS),
+            http2=False,
+            limits=httpx.Limits(max_keepalive_connections=32, max_connections=MAX_LANE_REQUESTS, keepalive_expiry=30.0),
             trust_env=False,
-            timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=8, pool=REQUEST_TIMEOUT),
+            timeout=httpx.Timeout(REQUEST_TIMEOUT, connect=8.0),
         )
 
     async def _trace(self, event: str, info: Dict) -> None:
@@ -645,7 +652,7 @@ class _HttpLane:
         started = time.monotonic()
         async with self.client.stream('HEAD', 'https://' + self.host + '/api',
                                      extensions={'trace': self._trace}) as response:
-            if response.http_version != 'HTTP/2':
+            if response.http_version not in ('HTTP/1.1', 'HTTP/2'):
                 raise ValueError('CF /api preflight negotiated ' + response.http_version)
             if not (200 <= response.status_code < 300 or response.status_code in (405, 501)):
                 raise ConnectionError('CF /api preflight HTTP %d cf_ray=%s' % (
@@ -708,6 +715,11 @@ class _HttpLane:
                     trace.sent_at = time.monotonic()
                     trace.phase = 'headers' if trace.headers_at is None else 'body'
 
+        if trace is not None and trace.sent_at is None:
+            trace.sent_at = time.monotonic()
+        if channel is not None and request_task not in channel.sent_since:
+            channel.sent_since[request_task] = time.monotonic()
+
         def response_started():
             nonlocal receiving
             if trace is not None and trace.headers_at is None:
@@ -730,7 +742,7 @@ class _HttpLane:
                                            if c.isascii() and (c.isalnum() or c == '-'))
                 self.slow_headers += int(headers_at - started >= SLOW_RESPONSE_SECONDS)
                 self.max_headers_seconds = max(self.max_headers_seconds, headers_at - started)
-                if response.http_version != 'HTTP/2':
+                if response.http_version not in ('HTTP/1.1', 'HTTP/2'):
                     raise ValueError('CF /api downgraded to ' + response.http_version)
                 if response.status_code in (403, 404, 429, 444):
                     raise _MTProtoTransportError(-response.status_code, 'HTTP %d cf_ray=%s' % (
@@ -758,6 +770,8 @@ class _HttpLane:
                         trace.received += len(chunk)
                     if channel is not None:
                         channel.last_progress = time.monotonic()
+                    if declared_length is not None and len(content) >= declared_length:
+                        break
                 received = len(content)
                 if (declared_length is not None
                         and response.headers.get('content-encoding', 'identity') == 'identity'
@@ -797,7 +811,6 @@ class _HttpLane:
             raise
         except (httpx.HTTPError, OSError, ValueError, BufferError):
             self.errors += 1
-            self.failed_until = time.monotonic() + DOMAIN_COOLDOWN
             raise
         finally:
             self.reply_buffer_bytes -= buffered

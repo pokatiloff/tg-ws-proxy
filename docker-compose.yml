@@ -1,0 +1,16 @@
+services:
+  tg-ws-proxy:
+    image: valnesfjord/tg-ws-proxy-rs:latest
+    container_name: tg-ws-proxy
+    restart: unless-stopped
+    network_mode: "host"
+    command: [
+      "--port", "1444",
+      "--secret", "627fc475af3747b6e8d49955879bab37",
+      "--listen-faketls-domain", "yandex.ru",
+      "--link-ip", "192.168.1.99",
+      "--default-domains",
+      "--cf-domain", "pktlff.ru",
+      "--no-h2",
+      "-v"
+    ]
